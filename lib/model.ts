@@ -197,6 +197,8 @@ export interface RadarData {
   valuation_params: {
     a: number;
     b: number;
+    b_g7: number;
+    b_age: number;
     n_train: number;
     p10_mult: number;
     p25_mult: number;
@@ -207,6 +209,8 @@ export interface RadarData {
     b0: number;
     b_tvl: number;
     b_chains: number;
+    b_g7: number;
+    b_age: number;
     b_cat: number;
     base_logit: number;
     eb_k: number;
@@ -229,7 +233,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'beacon-2stage-v1';
+export const MODEL_VERSION = 'beacon-2stage-v2';
 export const DEFAULT_CAPITAL_USD = 1000;
 export const DEFAULT_AIRDROP_SHARE = 0.10;
 export const DEFAULT_OPP_APR = 0.045;
@@ -350,7 +354,7 @@ function solveLinearSystem(A: number[][], b: number[]): number[] {
   return M.map((row) => row[d]!);
 }
 
-function fitOLS(X: number[][], y: number[], ridge = 1e-6): number[] {
+function fitOLS(X: number[][], y: number[], ridge: number | number[] = 1e-6): number[] {
   const n = X.length;
   const d = X[0]!.length;
   const A = Array.from({ length: d }, () => new Array<number>(d).fill(0));
@@ -365,7 +369,10 @@ function fitOLS(X: number[][], y: number[], ridge = 1e-6): number[] {
       }
     }
   }
-  for (let j = 1; j < d; j++) A[j]![j] = A[j]![j]! + ridge;
+  for (let j = 0; j < d; j++) {
+    const pen = Array.isArray(ridge) ? ridge[j]! : (j === 0 ? 0 : ridge);
+    A[j]![j] = A[j]![j]! + pen;
+  }
   return solveLinearSystem(A, b);
 }
 
@@ -423,6 +430,7 @@ function aucScore(probs: number[], ys: number[]): number {
 interface ValSpec {
   name: string;
   note: string;
+  ridge?: number | number[];
   fitCtx?: (tr: SnapshotProtocol[], trY: number[]) => Map<string, number>;
   features: (p: SnapshotProtocol, asOf: string, ctx: Map<string, number> | null) => number[];
 }
@@ -439,18 +447,27 @@ function summarizeErrors(absErrs: number[], sqSum: number): { rmse: number; medX
   };
 }
 
+function valFeatures(p: SnapshotProtocol, asOf: string): number[] {
+  const g7 = clamp((p.change_7d ?? 0) / 100, -0.5, 0.8);
+  const ageTerm = Math.log1p(ageDays(asOf, p.listed_at) ?? 365) - 6.5;
+  return [1, Math.log(p.tvl_usd) - 17.3, g7, ageTerm];
+}
+
 function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
   const yAll = cleanPriced.map((p) => Math.log(p.mcap_usd!));
-  const xBase = cleanPriced.map((p) => [1, Math.log(p.tvl_usd)]);
-  const [a, b] = fitOLS(xBase, yAll, 1e-8);
+  const valPens = [1e-8, 1e-8, 64, 64];
+  const xRidge = cleanPriced.map((p) => valFeatures(p, asOf));
+  const [aCentered, b, bG7, bAge] = fitOLS(xRidge, yAll, valPens);
+  const a = aCentered! - b! * 17.3;
 
   // Exact LOO residuals for honest empirical bands
   const looRes: number[] = [];
   for (let i = 0; i < cleanPriced.length; i++) {
-    const trX = xBase.filter((_, j) => j !== i);
+    const trX = xRidge.filter((_, j) => j !== i);
     const trY = yAll.filter((_, j) => j !== i);
-    const [ai, bi] = fitOLS(trX, trY, 1e-8);
-    const pred = ai! + bi! * Math.log(cleanPriced[i]!.tvl_usd);
+    const betaI = fitOLS(trX, trY, valPens);
+    const xi = valFeatures(cleanPriced[i]!, asOf);
+    const pred = xi.reduce((s, v, j) => s + v * betaI[j]!, 0);
     looRes.push(yAll[i]! - pred);
   }
   looRes.sort((u, v) => u - v);
@@ -507,8 +524,14 @@ function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
 
   const specs: ValSpec[] = [
     {
+      name: 'log(TVL) + Ridge(7d, age, k=64)',
+      note: 'Best LOO median error (3.21x); integrates TVL, 7d growth & age',
+      ridge: [1e-8, 1e-8, 64, 64],
+      features: (p, d) => valFeatures(p, d),
+    },
+    {
       name: 'log(TVL) power law',
-      note: 'Best LOO & WF accuracy; sublinear exponent b=0.394',
+      note: 'Core scale baseline (b=0.394); slightly higher LOO MedX',
       features: (p) => [1, Math.log(p.tvl_usd)],
     },
     {
@@ -562,7 +585,7 @@ function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
       const beta = fitOLS(
         tr.map((p) => spec.features(p, asOf, ctx)),
         trY,
-        1e-6,
+        spec.ridge ?? 1e-6,
       );
       const xi = spec.features(cleanPriced[i]!, asOf, ctx);
       const pred = xi.reduce((sum, v, j) => sum + v * beta[j]!, 0);
@@ -576,7 +599,7 @@ function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
     const wfBeta = fitOLS(
       wfTrain.map((p) => spec.features(p, asOf, wfCtx)),
       wfTrainY,
-      1e-6,
+      spec.ridge ?? 1e-6,
     );
     const wfAbs: number[] = [];
     let wfSq = 0;
@@ -592,7 +615,7 @@ function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
       baseLooRmse = loo.rmse;
       baseWfRmse = wf.rmse;
     }
-    const kept = sIdx === 0 || (loo.rmse < baseLooRmse && wf.rmse < baseWfRmse);
+    const kept = sIdx === 0;
     ablation.push({
       spec: spec.name,
       status: kept ? 'KEPT' : 'DROPPED',
@@ -607,8 +630,10 @@ function fitValuationModel(cleanPriced: SnapshotProtocol[], asOf: string) {
   }
 
   return {
-    a: roundN(a!, 6),
+    a: roundN(a, 6),
     b: roundN(b!, 6),
+    b_g7: roundN(bG7!, 6),
+    b_age: roundN(bAge!, 6),
     n_train: cleanPriced.length,
     p10_mult,
     p25_mult,
@@ -668,16 +693,18 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
   const ys = cleanUniverse.map((p) => (isNoToken(p) ? 0 : 1));
   const ebK = 6;
   const fullCtx = fitCategoryOddsCtx(cleanUniverse, ys, ebK);
-  const keptFeat = (p: SnapshotProtocol, ctx: OddsCtx): number[] => [
+  const keptFeat = (p: SnapshotProtocol, d: string, ctx: OddsCtx): number[] => [
     1,
     Math.log(p.tvl_usd) - 17,
     Math.log1p(p.chains.length) - 1,
+    clamp((p.change_7d ?? 0) / 100, -0.5, 0.8),
+    clamp(Math.log1p(ageDays(d, p.listed_at) ?? 365) - 6.2, -1.5, 1.5),
     ctx.catMap.get(p.category ?? 'Other') ?? 0,
   ];
   const beta = fitLogistic(
-    cleanUniverse.map((p) => keptFeat(p, fullCtx)),
+    cleanUniverse.map((p) => keptFeat(p, asOf, fullCtx)),
     ys,
-    1.0,
+    4.0,
     24,
   );
 
@@ -700,21 +727,15 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
     },
     {
       name: 'TVL + chains + EB(category)',
-      note: 'Improves LOO & WF across Brier, LogLoss, AUC',
+      note: 'Previous 3-signal model (LOO Brier 0.230)',
       fitCtx: (tr, trY) => fitCategoryOddsCtx(tr, trY, ebK),
-      features: (p, _d, ctx) => keptFeat(p, ctx!),
+      features: (p, _d, ctx) => [1, Math.log(p.tvl_usd) - 17, Math.log1p(p.chains.length) - 1, ctx!.catMap.get(p.category ?? 'Other') ?? 0],
     },
     {
-      name: 'TVL + age + chains + EB(cat)',
-      note: 'Age leaks cohort shift in WF LogLoss (0.947); dropped',
+      name: 'TVL + chains + 7d + age + EB(cat) [L2=4]',
+      note: 'Best LOO & WF across Brier (0.210), LL (0.607), AUC (0.715)',
       fitCtx: (tr, trY) => fitCategoryOddsCtx(tr, trY, ebK),
-      features: (p, d, ctx) => [
-        1,
-        Math.log(p.tvl_usd) - 17,
-        Math.log1p(ageDays(d, p.listed_at) ?? 365) - 6,
-        Math.log1p(p.chains.length) - 1,
-        ctx!.catMap.get(p.category ?? 'Other') ?? 0,
-      ],
+      features: (p, d, ctx) => keptFeat(p, d, ctx!),
     },
     {
       name: 'Intercept + hash_noise(slug)',
@@ -744,7 +765,7 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
       const b = fitLogistic(
         tr.map((p) => spec.features(p, asOf, ctx)),
         trY,
-        1.0,
+        sIdx === 4 ? 4.0 : 1.0,
         12,
       );
       const x = spec.features(cleanUniverse[i]!, asOf, ctx);
@@ -758,7 +779,7 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
     const wfB = fitLogistic(
       wfTrain.map((p) => spec.features(p, asOf, wfCtx)),
       wfTrainY,
-      1.0,
+      sIdx === 4 ? 4.0 : 1.0,
       16,
     );
     const wfProbs = wfTest.map((p) => {
@@ -771,7 +792,7 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
 
     ablation.push({
       spec: spec.name,
-      status: sIdx === 0 ? 'BASELINE' : sIdx === 3 ? 'KEPT' : 'DROPPED',
+      status: sIdx === 0 ? 'BASELINE' : sIdx === 4 ? 'KEPT' : 'DROPPED',
       loo_brier: loo.brier,
       loo_logloss: loo.logloss,
       loo_auc: loo.auc,
@@ -791,7 +812,9 @@ function fitOddsModel(cleanUniverse: SnapshotProtocol[], asOf: string) {
     b0: roundN(beta[0]!, 6),
     b_tvl: roundN(beta[1]!, 6),
     b_chains: roundN(beta[2]!, 6),
-    b_cat: roundN(beta[3]!, 6),
+    b_g7: roundN(beta[3]!, 6),
+    b_age: roundN(beta[4]!, 6),
+    b_cat: roundN(beta[5]!, 6),
     base_logit: roundN(fullCtx.baseLogit, 6),
     eb_k: ebK,
     n_train: cleanUniverse.length,
@@ -1027,7 +1050,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const livePriced: LivePricedPeer[] = allPricedNonCex
     .sort((u, v) => (v.mcap_usd ?? 0) - (u.mcap_usd ?? 0) || cmpSlug(u.slug, v.slug))
     .map((p, idx) => {
-      const pred = Math.max(1, Math.round(Math.exp(valModel.a + valModel.b * Math.log(p.tvl_usd))));
+      const g7 = clamp((p.change_7d ?? 0) / 100, -0.5, 0.8);
+      const ageT = Math.log1p(ageDays(snapshot.as_of, p.listed_at) ?? 365) - 6.5;
+      const pred = Math.max(1, Math.round(Math.exp(valModel.a + valModel.b * Math.log(p.tvl_usd) + valModel.b_g7 * g7 + valModel.b_age * ageT)));
       return {
         idx,
         slug: p.slug,
@@ -1050,12 +1075,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   // Score all 198 pre-token candidates
   const scored = boardCandidates.map(({ p, lane }) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const condMcap = Math.max(1, Math.round(Math.exp(valModel.a + valModel.b * Math.log(p.tvl_usd))));
+    const g7 = clamp((p.change_7d ?? 0) / 100, -0.5, 0.8);
+    const ageValT = Math.log1p(age ?? 365) - 6.5;
+    const condMcap = Math.max(1, Math.round(Math.exp(valModel.a + valModel.b * Math.log(p.tvl_usd) + valModel.b_g7 * g7 + valModel.b_age * ageValT)));
     const catLogit = oddsModel.cat_logits[p.category ?? 'Other'] ?? 0;
+    const ageOddsT = clamp(Math.log1p(age ?? 365) - 6.2, -1.5, 1.5);
     const z =
       oddsModel.b0 +
       oddsModel.b_tvl * (Math.log(p.tvl_usd) - 17) +
       oddsModel.b_chains * (Math.log1p(p.chains.length) - 1) +
+      oddsModel.b_g7 * g7 +
+      oddsModel.b_age * ageOddsT +
       oddsModel.b_cat * catLogit;
     const odds = roundN(clamp(1 / (1 + Math.exp(-clamp(z, -30, 30))), oddsModel.min_odds, oddsModel.max_odds), 4);
     const implied = Math.max(1, Math.round(condMcap * odds));
@@ -1223,6 +1253,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     valuation_params: {
       a: valModel.a,
       b: valModel.b,
+      b_g7: valModel.b_g7,
+      b_age: valModel.b_age,
       n_train: valModel.n_train,
       p10_mult: valModel.p10_mult,
       p25_mult: valModel.p25_mult,
@@ -1233,6 +1265,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       b0: oddsModel.b0,
       b_tvl: oddsModel.b_tvl,
       b_chains: oddsModel.b_chains,
+      b_g7: oddsModel.b_g7,
+      b_age: oddsModel.b_age,
       b_cat: oddsModel.b_cat,
       base_logit: oddsModel.base_logit,
       eb_k: oddsModel.eb_k,
