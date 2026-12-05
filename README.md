@@ -1,5 +1,9 @@
 # Beacon — Token Launch Radar (`token-radar-01`)
 
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/chaucerj/beacon-token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/chaucerj/beacon-token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
 Two-stage empirical pre-token protocol radar built in Node 22 (standard library only) with a static zero-network dashboard.
 
 ## Architecture
@@ -12,8 +16,12 @@ Two-stage empirical pre-token protocol radar built in Node 22 (standard library 
   - **Stage 3 — Costed 7-Step Farm Plans**: Chain-gas-priced farm plans (`Day 0` to `Day Hold+1`) computing Gross EV, Gas Cost, Opportunity Cost, Net EV, and Net `$/hr` (`FARM >= $15/hr`).
 - **`dashboard/`**: Zero-network static editorial UI (`56,623` bytes total, fitting completely in `dossier.json` with zero truncation) featuring live client-side model parity verification (`198/198` exact), interactive sandbox sliders, SVG log-log peer size curves, and 4 views.
 
-## Run Locally
+## Run it
 
-```bash
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../kit/token-radar-01-kit/input/snapshot.json
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input /input/snapshot.json
 ```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
